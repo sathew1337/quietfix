@@ -11,6 +11,18 @@ requires-python = ">=3.10"
 license = "MIT"
 dependencies = ["anthropic>=1.0"]
 keywords = ["security", "dependencies", "patch", "wordpress", "npm", "pypi"]
+authors = [{ name = "sathew" }]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Topic :: Security",
+    "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Repository = "https://github.com/sathew1337/quietfix"
+Issues = "https://github.com/sathew1337/quietfix/issues"
 
 [project.scripts]
 quietfix = "quietfix.cli:main"

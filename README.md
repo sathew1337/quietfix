@@ -24,11 +24,11 @@ SECURITY FIX FOUND (confidence 0.97)
 
 ## Install
 
-Not on PyPI yet. From a checkout:
+```
+pipx install quietfix
+```
 
-```
-uv tool install .
-```
+or `uv tool install quietfix`.
 
 You need access to the Claude API. Either sign in with Anthropic's CLI (`ant auth login`) or set `ANTHROPIC_API_KEY`. Requests are billed to your own account.
 
