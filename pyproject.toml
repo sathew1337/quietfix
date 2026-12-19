@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quietfix"
+version = "0.1.0"
+description = "Tells you whether a package update quietly fixes a security bug, by reading the code diff between two releases."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = ["anthropic>=1.0"]
+keywords = ["security", "dependencies", "patch", "wordpress", "npm", "pypi"]
+
+[project.scripts]
+quietfix = "quietfix.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quietfix"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
