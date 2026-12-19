@@ -21,3 +21,33 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install . pytest
       - run: pytest -q
+
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Commit a dependency update to review
+        id: fixture
+        run: |
+          git config user.name ci
+          git config user.email ci@example.com
+          mkdir fixture
+          echo '{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/minimist":{"version":"1.2.5"}}}' > fixture/package-lock.json
+          git add fixture && git commit -q -m "fixture: before"
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          sed -i 's/1\.2\.5/1.2.6/' fixture/package-lock.json
+          git commit -q -am "fixture: after"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: quietfix
+        uses: ./
+        with:
+          base: ${{ steps.fixture.outputs.base }}
+          head: ${{ steps.fixture.outputs.head }}
+          dry-run: "true"
+      - name: The action saw one changed package
+        env:
+          CHANGED: ${{ steps.quietfix.outputs.changed }}
+          REPORT: ${{ steps.quietfix.outputs.report }}
+        run: |
+          test "$CHANGED" = "1"
+          grep -q "minimist" "$REPORT"

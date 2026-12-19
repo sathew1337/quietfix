@@ -1,0 +1,163 @@
+name: quietfix
+description: Comment on dependency update pull requests when an update quietly fixes a security bug
+author: sathew
+branding:
+  icon: eye
+  color: gray-dark
+
+inputs:
+  anthropic-api-key:
+    description: >-
+      Claude API key. Pass it from a secret. When it is empty (pull requests from forks,
+      or Dependabot without a Dependabot secret) the step is skipped with a notice.
+    default: ""
+  base:
+    description: Commit before the update. Defaults to the base of the pull request.
+    default: ${{ github.event.pull_request.base.sha }}
+  head:
+    description: Commit after the update. Defaults to the head of the pull request.
+    default: ${{ github.event.pull_request.head.sha }}
+  max-packages:
+    description: Review at most this many updated packages in one run. Direct dependencies go first.
+    default: "10"
+  max-chars:
+    description: Skip a package whose code diff is larger than this many characters.
+    default: "800000"
+  comment:
+    description: >-
+      When to comment on the pull request: "always" (whenever a package was reviewed),
+      "fixes" (only when a security fix was found) or "never".
+    default: always
+  fail-on-fix:
+    description: Set to "true" to fail the step when an update looks like a security fix.
+    default: "false"
+  dry-run:
+    description: Set to "true" to list the updated packages and diff sizes without calling the model. Needs no API key.
+    default: "false"
+  model:
+    description: Claude model to use. Empty means the tool's default.
+    default: ""
+  effort:
+    description: How hard the model thinks (low, medium, high, xhigh, max).
+    default: high
+  summary:
+    description: Set to "false" to leave the job summary alone.
+    default: "true"
+  github-token:
+    description: Token used to write the pull request comment. Needs pull-requests write permission.
+    default: ${{ github.token }}
+  python:
+    description: Python interpreter (3.10 or newer) used to create the tool's own virtual environment.
+    default: python3
+
+outputs:
+  changed:
+    description: Number of packages whose version changed in a supported lockfile.
+    value: ${{ steps.review.outputs.changed }}
+  reviewed:
+    description: Number of packages the model reviewed.
+    value: ${{ steps.review.outputs.reviewed }}
+  security-fixes:
+    description: Number of reviewed updates that look like a security fix.
+    value: ${{ steps.review.outputs.security-fixes }}
+  report:
+    description: Path of the Markdown report, empty when nothing changed.
+    value: ${{ steps.review.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - id: review
+      shell: bash
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        QF_BASE: ${{ inputs.base }}
+        QF_HEAD: ${{ inputs.head }}
+        QF_MAX_PACKAGES: ${{ inputs.max-packages }}
+        QF_MAX_CHARS: ${{ inputs.max-chars }}
+        QF_DRY_RUN: ${{ inputs.dry-run }}
+        QF_MODEL: ${{ inputs.model }}
+        QF_EFFORT: ${{ inputs.effort }}
+        QF_SUMMARY: ${{ inputs.summary }}
+        QF_PYTHON: ${{ inputs.python }}
+      run: |
+        set -euo pipefail
+        {
+          echo "changed=0"
+          echo "reviewed=0"
+          echo "security-fixes=0"
+          echo "report="
+        } >> "$GITHUB_OUTPUT"
+
+        if [ -z "$QF_BASE" ] || [ -z "$QF_HEAD" ]; then
+          echo "::error::quietfix needs a base and a head commit. Run it on pull_request events or set the base and head inputs."
+          exit 1
+        fi
+        if [ "$QF_DRY_RUN" != "true" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+          echo "::notice::quietfix skipped: no API key. Secrets are not passed to pull requests from forks, and Dependabot reads its own secret store (Settings, Secrets and variables, Dependabot)."
+          exit 0
+        fi
+
+        venv="$RUNNER_TEMP/quietfix-venv"
+        "$QF_PYTHON" -m venv "$venv"
+        "$venv/bin/python" -m pip install --quiet --disable-pip-version-check "$GITHUB_ACTION_PATH"
+
+        for commit in "$QF_BASE" "$QF_HEAD"; do
+          git cat-file -e "${commit}^{commit}" 2>/dev/null || git fetch --quiet --depth=1 origin "$commit"
+        done
+
+        report="$RUNNER_TEMP/quietfix-report.md"
+        result="$RUNNER_TEMP/quietfix-result.json"
+        args=(pr --base "$QF_BASE" --head "$QF_HEAD" --max-packages "$QF_MAX_PACKAGES" --max-chars "$QF_MAX_CHARS" --effort "$QF_EFFORT" --markdown "$report" --json)
+        if [ -n "$QF_MODEL" ]; then args+=(--model "$QF_MODEL"); fi
+        if [ "$QF_DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+        "$venv/bin/quietfix" "${args[@]}" > "$result"
+
+        "$venv/bin/python" - "$result" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1]))
+        print(f"changed={data['changed_packages']}")
+        print(f"reviewed={data['reviewed']}")
+        print(f"security-fixes={data['security_fixes']}")
+        PY
+
+        if [ -s "$report" ]; then
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+          if [ "$QF_SUMMARY" = "true" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+        else
+          echo "quietfix: no dependency version changes in supported lockfiles"
+        fi
+
+    - id: comment
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        QF_COMMENT: ${{ inputs.comment }}
+        QF_DRY_RUN: ${{ inputs.dry-run }}
+        QF_PR: ${{ github.event.pull_request.number }}
+        QF_REPORT: ${{ steps.review.outputs.report }}
+        QF_REVIEWED: ${{ steps.review.outputs.reviewed }}
+        QF_FIXES: ${{ steps.review.outputs.security-fixes }}
+      run: |
+        set -euo pipefail
+        if [ "$QF_DRY_RUN" = "true" ] || [ "$QF_COMMENT" = "never" ] || [ -z "$QF_PR" ] || [ -z "$QF_REPORT" ]; then exit 0; fi
+        if [ "$QF_REVIEWED" = "0" ]; then exit 0; fi
+        if [ "$QF_COMMENT" = "fixes" ] && [ "$QF_FIXES" = "0" ]; then exit 0; fi
+
+        comments="repos/$GITHUB_REPOSITORY/issues/$QF_PR/comments"
+        existing=$(gh api "$comments" --paginate --jq '.[] | select(.user.type == "Bot" and (.body | startswith("<!-- quietfix -->"))) | .id' | head -n 1) || true
+        if [ -n "$existing" ]; then
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F "body=@$QF_REPORT" > /dev/null
+        else
+          gh api --method POST "$comments" -F "body=@$QF_REPORT" > /dev/null
+        fi
+
+    - shell: bash
+      env:
+        QF_FAIL: ${{ inputs.fail-on-fix }}
+        QF_FIXES: ${{ steps.review.outputs.security-fixes }}
+      run: |
+        if [ "$QF_FAIL" = "true" ] && [ "${QF_FIXES:-0}" != "0" ]; then
+          echo "::error::quietfix: $QF_FIXES update(s) look like a security fix"
+          exit 1
+        fi

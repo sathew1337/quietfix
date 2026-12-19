@@ -7,7 +7,7 @@ import sys
 
 import anthropic
 
-from . import __version__, diffing, fetch, review
+from . import __version__, diffing, fetch, pr, review
 
 EXIT_FIX_FOUND = 3
 
@@ -42,6 +42,20 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("old")
     sp.add_argument("new")
     sp.add_argument("--changelog", help="file with the changelog entry of the newer release")
+    common(sp)
+
+    sp = sub.add_parser(
+        "pr", help="review every dependency update between two git commits (lockfile changes)",
+        epilog="example: quietfix pr --base origin/main --markdown report.md",
+    )
+    sp.add_argument("--base", required=True, help="git commit or ref before the update")
+    sp.add_argument("--head", default="HEAD", help="git commit or ref after the update (default HEAD)")
+    sp.add_argument("--repo", default=".", help="path to the git repository (default: current folder)")
+    sp.add_argument("--max-packages", type=int, default=pr.DEFAULT_MAX_PACKAGES,
+                    help=f"review at most this many packages (default {pr.DEFAULT_MAX_PACKAGES})")
+    sp.add_argument("--max-chars", type=int, default=pr.DEFAULT_MAX_CHARS,
+                    help="skip a package whose diff is larger than this many characters")
+    sp.add_argument("--markdown", metavar="FILE", help="also write the report as Markdown to FILE")
     common(sp)
     return p
 
@@ -107,8 +121,54 @@ def _print_text(result: dict) -> None:
     print("This is a model's reading of a diff, not a verified vulnerability report.")
 
 
+def _api_error(exc: Exception) -> str:
+    if isinstance(exc, anthropic.AuthenticationError):
+        return "no valid Claude API credentials. Run `ant auth login` or set ANTHROPIC_API_KEY."
+    if isinstance(exc, anthropic.RateLimitError):
+        return "rate limited by the API, try again later"
+    if isinstance(exc, anthropic.APIStatusError):
+        return f"API error {exc.status_code}: {exc.message}"
+    return "could not reach the Claude API"
+
+
+def _run_pr(args: argparse.Namespace) -> int:
+    try:
+        changes, notes = pr.changed_packages(args.repo, args.base, args.head)
+    except pr.GitError as exc:
+        print(f"quietfix: {exc}", file=sys.stderr)
+        return 2
+    try:
+        outcomes = pr.review_changes(changes, args.max_packages, args.max_chars, args.dry_run,
+                                     model=args.model, effort=args.effort)
+    except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+        print(f"quietfix: {_api_error(exc)}", file=sys.stderr)
+        return 2
+    fixes = sum(1 for o in outcomes if o.status == "fix")
+    reviewed = sum(1 for o in outcomes if o.status in ("fix", "clean"))
+    report = pr.markdown(outcomes, notes, args.dry_run) if outcomes else ""
+    if args.markdown:
+        with open(args.markdown, "w", encoding="utf-8") as handle:
+            handle.write(report)
+    if args.json:
+        print(json.dumps({
+            "changed_packages": len(outcomes), "reviewed": reviewed, "security_fixes": fixes, "notes": notes,
+            "packages": [{
+                "ecosystem": o.change.ecosystem, "name": o.change.name, "old": o.change.old, "new": o.change.new,
+                "lockfile": o.change.lockfile, "direct": o.change.direct, "status": o.status, "detail": o.detail,
+                "findings": o.review.findings if o.review else [],
+            } for o in outcomes],
+        }, indent=2))
+    elif outcomes:
+        print(report)
+    else:
+        print("No dependency version changes found in supported lockfiles.")
+    return EXIT_FIX_FOUND if (args.exit_code and fixes) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.source == "pr":
+        return _run_pr(args)
     try:
         old, new, kind, changelog, skip_bundles = _load(args)
     except fetch.FetchError as exc:
@@ -132,17 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     except review.Refused as exc:
         print(f"quietfix: {exc}", file=sys.stderr)
         return 2
-    except anthropic.AuthenticationError:
-        print("quietfix: no valid Claude API credentials. Run `ant auth login` or set ANTHROPIC_API_KEY.", file=sys.stderr)
-        return 2
-    except anthropic.RateLimitError:
-        print("quietfix: rate limited by the API, try again later", file=sys.stderr)
-        return 2
-    except anthropic.APIStatusError as exc:
-        print(f"quietfix: API error {exc.status_code}: {exc.message}", file=sys.stderr)
-        return 2
-    except anthropic.APIConnectionError:
-        print("quietfix: could not reach the Claude API", file=sys.stderr)
+    except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+        print(f"quietfix: {_api_error(exc)}", file=sys.stderr)
         return 2
 
     result.update({
