@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quietfix"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tells you whether a package update quietly fixes a security bug, by reading the code diff between two releases."
 readme = "README.md"
 requires-python = ">=3.10"

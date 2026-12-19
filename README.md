@@ -39,6 +39,7 @@ quietfix wp <plugin-slug> <old> <new>      # WordPress.org plugin
 quietfix npm <package> <old> <new>         # npm, scoped names work
 quietfix pypi <package> <old> <new>        # PyPI, source archive or pure-Python wheel
 quietfix diff <old> <new>                  # two local folders or archives
+quietfix pr --base <commit>                # every dependency update since that commit
 ```
 
 Options:
@@ -48,6 +49,66 @@ Options:
 - `--exit-code` exits with 3 when a security fix is found, for use in scripts and CI.
 - `--model` and `--effort` change the Claude model and how hard it thinks. The default is `claude-opus-5-5` at `high`.
 - `--changelog FILE` (with `diff`) supplies the changelog entry to compare against.
+
+`quietfix pr` reads the lockfiles that changed between two commits of a git repository (`--base`, and `--head`, which defaults to `HEAD`), works out which packages moved from one version to another, and reviews each of them. It understands `package-lock.json`, `npm-shrinkwrap.json`, `uv.lock`, `poetry.lock` and `requirements*.txt` with pinned versions. `--markdown FILE` writes the report as Markdown, `--max-packages` and `--max-chars` cap what one run may send to the model.
+
+## GitHub Action
+
+The same check, run on pull requests that update dependencies (Dependabot, Renovate or by hand). It leaves one comment on the pull request and updates it on later pushes.
+
+```yaml
+name: quietfix
+on:
+  pull_request:
+    paths: ["**/package-lock.json", "**/uv.lock", "**/poetry.lock", "**/requirements*.txt"]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  quietfix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: sathew1337/quietfix@v0.2.0
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+```
+
+The comment looks like this:
+
+> **quietfix: 1 update in this pull request looks like a security fix**
+>
+> | Package | Update | Result |
+> |---|---|---|
+> | minimist (npm, direct) | 1.2.5 → 1.2.6 | **security fix**: prototype pollution (confidence 0.97) |
+> | left-pad (npm) | 1.2.0 → 1.3.0 | no security fix found (confidence 0.97) |
+
+Inputs:
+
+| Input | Default | |
+|---|---|---|
+| `anthropic-api-key` | | Claude API key, from a secret. Without it the step is skipped with a notice. |
+| `max-packages` | `10` | Most packages reviewed in one run. Direct dependencies go first. |
+| `max-chars` | `800000` | A package with a larger diff is listed as not reviewed. |
+| `comment` | `always` | `always`, `fixes` (comment only when a fix is found) or `never`. |
+| `fail-on-fix` | `false` | `true` fails the step when an update looks like a security fix. |
+| `dry-run` | `false` | `true` lists the updated packages and diff sizes. No model call, no key needed. |
+| `model`, `effort` | `claude-opus-5-5`, `high` | |
+| `base`, `head` | the pull request's | Commits to compare, for use outside pull requests. |
+| `summary` | `true` | Also write the report to the job summary. |
+
+Outputs: `changed`, `reviewed`, `security-fixes`, `report` (path of the Markdown file).
+
+Things to know before you turn it on:
+
+- **Dependabot** pull requests do not see ordinary repository secrets. Add the key under Settings, Secrets and variables, Dependabot as well.
+- **Pull requests from forks** get no secrets, so the step skips itself there.
+- **Cost** is billed to your API account. A typical package update costs a few cents. The two caps above bound the worst case: a diff at the default size limit is about a dollar.
+- The action only reads lockfiles from git and downloads the named releases from npm and PyPI. It never installs or runs the packages, and it does not run code from the pull request.
+- The model's text is escaped before it goes into the comment: no links, no mentions, no HTML. A package cannot use its own source code to write to your pull request.
+- A package that changes in several versions at once (the lockfile holds two copies and both moved) is listed and skipped.
 
 ## How it works
 
@@ -81,7 +142,8 @@ This is a small sample of small plugins. The seven unannounced changes were chec
 - Minified and bundled code is not reviewed. For npm packages that ship only a bundle, most of the change may be listed as "not reviewed".
 - Files over 400 KB and single-file diffs over 600k characters are skipped and listed.
 - The changelog comparison works for WordPress plugins only. For npm and PyPI use `quietfix diff` with `--changelog`.
-- Not built yet: Composer packages, release notes from GitHub for npm and PyPI, a GitHub Action that comments on dependency update pull requests.
+- `quietfix pr` and the GitHub Action do not read `yarn.lock`, `pnpm-lock.yaml` or `composer.lock` yet, and they do not compare against changelogs.
+- Not built yet: Composer packages, release notes from GitHub for npm and PyPI.
 
 ## Development
 

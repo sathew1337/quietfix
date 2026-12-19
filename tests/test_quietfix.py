@@ -205,3 +205,207 @@ def test_exit_code_flag(tmp_path, monkeypatch, capsys):
     assert cli.main(["diff", str(tmp_path / "o"), str(tmp_path / "n"), "--exit-code"]) == cli.EXIT_FIX_FOUND
     assert cli.main(["diff", str(tmp_path / "o"), str(tmp_path / "n")]) == 0
     assert "SECURITY FIX FOUND" in capsys.readouterr().out
+
+
+# --- lockfiles -----------------------------------------------------------
+
+import subprocess
+
+from quietfix import lockfiles, pr
+
+
+def npm_lock(versions: dict[str, str]) -> str:
+    packages = {"": {"name": "app", "version": "1.0.0"}}
+    packages.update({path: {"version": v} for path, v in versions.items()})
+    return json.dumps({"lockfileVersion": 3, "packages": packages})
+
+
+def test_lockfile_kinds():
+    assert lockfiles.kind_of("package-lock.json") == "npm-lock"
+    assert lockfiles.kind_of("web/package-lock.json") == "npm-lock"
+    assert lockfiles.kind_of("uv.lock") == "toml-lock"
+    assert lockfiles.kind_of("requirements-dev.txt") == "requirements"
+    assert lockfiles.kind_of("yarn.lock") is None
+    assert lockfiles.kind_of("src/lock.py") is None
+
+
+def test_npm_lock_change_and_direct_first():
+    old = npm_lock({"node_modules/zeta": "1.0.0", "node_modules/alpha": "2.0.0", "node_modules/same": "3.0.0"})
+    new = npm_lock({"node_modules/zeta": "1.0.1", "node_modules/alpha": "2.1.0", "node_modules/same": "3.0.0"})
+    found, unclear = lockfiles.changes("npm-lock", old, new, "package-lock.json", {"zeta"})
+    assert [(c.name, c.old, c.new, c.direct) for c in found] == [("zeta", "1.0.0", "1.0.1", True), ("alpha", "2.0.0", "2.1.0", False)]
+    assert unclear == [] and found[0].ecosystem == "npm"
+
+
+def test_npm_nested_and_scoped_names():
+    versions = lockfiles.parse_npm_lock(npm_lock({"node_modules/@scope/pkg": "1.0.0", "node_modules/a/node_modules/b": "2.0.0"}))
+    assert versions == {"@scope/pkg": {"1.0.0"}, "b": {"2.0.0"}}
+
+
+def test_npm_several_copies_changing_is_unclear():
+    old = npm_lock({"node_modules/x": "1.0.0", "node_modules/a/node_modules/x": "2.0.0"})
+    new = npm_lock({"node_modules/x": "1.0.1", "node_modules/a/node_modules/x": "2.0.1"})
+    found, unclear = lockfiles.changes("npm-lock", old, new, "package-lock.json")
+    assert found == [] and unclear == ["x"]
+
+
+def test_added_and_removed_packages_are_not_changes():
+    found, _ = lockfiles.changes("npm-lock", npm_lock({"node_modules/a": "1.0.0"}), npm_lock({"node_modules/b": "1.0.0"}), "package-lock.json")
+    assert found == []
+
+
+def test_npm_lock_v1():
+    text = json.dumps({"lockfileVersion": 1, "dependencies": {"a": {"version": "1.0.0", "dependencies": {"b": {"version": "2.0.0"}}}}})
+    assert lockfiles.parse_npm_lock(text) == {"a": {"1.0.0"}, "b": {"2.0.0"}}
+
+
+def test_toml_lock_skips_the_project_itself():
+    text = '''version = 1
+
+[[package]]
+name = "My_Pkg"
+version = "1.2.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "other" },
+]
+
+[package.optional-dependencies]
+x = [{ name = "y", version = "9.9.9" }]
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "." }
+'''
+    assert lockfiles.parse_toml_lock(text) == {"my-pkg": {"1.2.3"}}
+
+
+def test_requirements_pins():
+    text = "requests==2.31.0\nFlask[async] == 3.0.0  # web\n-r other.txt\nloose>=1.0\n# comment\n"
+    assert lockfiles.parse_requirements(text) == {"requests": {"2.31.0"}, "flask": {"3.0.0"}}
+
+
+def test_requirements_wildcard_is_not_a_pin():
+    assert lockfiles.parse_requirements("a==1.2.*\nb==1.2.3 ; python_version < '3.12'\n") == {"b": {"1.2.3"}}
+
+
+def test_npm_packages_from_elsewhere_are_ignored():
+    text = json.dumps({"lockfileVersion": 3, "packages": {
+        "node_modules/a": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"},
+        "node_modules/b": {"version": "1.0.0", "resolved": "git+ssh://git@example.com/b.git#abc"},
+        "node_modules/c": {"version": "1.0.0", "resolved": "https://npm.example.com/c/-/c-1.0.0.tgz"}}})
+    assert lockfiles.parse_npm_lock(text) == {"a": {"1.0.0"}}
+
+
+def test_broken_lockfile_gives_nothing():
+    assert lockfiles.parse_npm_lock("{not json") == {}
+
+
+# --- pr ------------------------------------------------------------------
+
+def git(repo, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=repo, check=True, capture_output=True)
+
+
+def make_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "package.json").write_text(json.dumps({"dependencies": {"left": "^1.0.0"}}))
+    (repo / "package-lock.json").write_text(npm_lock({"node_modules/left": "1.0.0", "node_modules/deep": "5.0.0"}))
+    (repo / "requirements.txt").write_text("requests==2.31.0\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "one")
+    (repo / "package-lock.json").write_text(npm_lock({"node_modules/left": "1.0.1", "node_modules/deep": "5.0.1"}))
+    (repo / "requirements.txt").write_text("requests==2.32.0\n")
+    (repo / "notes.txt").write_text("unrelated\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "two")
+    return str(repo)
+
+
+def test_changed_packages_from_git(tmp_path):
+    changes, notes = pr.changed_packages(make_repo(tmp_path), "HEAD~1", "HEAD")
+    assert [(c.ecosystem, c.name, c.old, c.new, c.direct) for c in changes] == [
+        ("npm", "left", "1.0.0", "1.0.1", True),
+        ("npm", "deep", "5.0.0", "5.0.1", False),
+        ("pypi", "requests", "2.31.0", "2.32.0", False),
+    ]
+    assert notes == []
+
+
+def test_bad_ref_is_a_git_error(tmp_path):
+    with pytest.raises(pr.GitError):
+        pr.changed_packages(make_repo(tmp_path), "no-such-ref", "HEAD")
+
+
+def fake_releases(monkeypatch, old_files, new_files):
+    monkeypatch.setattr(pr, "_load", lambda change: (release(old_files), release(new_files), "npm package"))
+
+
+def change(name="left"):
+    return lockfiles.Change("npm", name, "1.0.0", "1.0.1", "package-lock.json")
+
+
+def test_review_changes_statuses(monkeypatch):
+    fake_releases(monkeypatch, {"index.js": "a\n"}, {"index.js": "b\n"})
+    verdicts = iter([review.Review(security_fix=True, confidence=0.9, findings=[verdict(True, "RCE")], served_by={"claude-opus-5-5"}),
+                     review.Review(security_fix=False, confidence=0.8, notes=[verdict(False)], served_by={"claude-opus-5-5"})])
+    monkeypatch.setattr(review, "review_diff", lambda *a, **k: next(verdicts))
+    outcomes = pr.review_changes([change("a"), change("b"), change("c")], max_packages=2)
+    assert [o.status for o in outcomes] == ["fix", "clean", "skipped"]
+    assert "package limit" in outcomes[2].detail
+
+
+def test_large_or_empty_diffs_are_skipped_without_a_model_call(monkeypatch):
+    monkeypatch.setattr(review, "review_diff", lambda *a, **k: pytest.fail("model must not be called"))
+    fake_releases(monkeypatch, {"index.js": "a\n"}, {"index.js": "b\n" * 500})
+    assert pr.review_changes([change()], max_chars=100)[0].detail.startswith("diff too large")
+    fake_releases(monkeypatch, {"index.js": "a\n"}, {"index.js": "a\n"})
+    assert pr.review_changes([change()])[0].detail == "no code changes"
+    fake_releases(monkeypatch, {"index.js": "a\n"}, {"index.js": "b\n"})
+    assert pr.review_changes([change()], dry_run=True)[0].status == "dry"
+
+
+def test_download_failure_is_reported_not_raised(monkeypatch):
+    def boom(change):
+        raise fetch.FetchError("npm has no tarball for left@1.0.1")
+    monkeypatch.setattr(pr, "_load", boom)
+    assert pr.review_changes([change()])[0].status == "skipped"
+
+
+def test_markdown_report_is_inert():
+    hostile = {"security_fix": True, "confidence": 0.9, "vulnerability_class": "XSS | <img src=x>",
+               "attacker": "@everyone", "location": "a.js", "summary": "see [here](https://evil.example/x) and http://evil.example www.evil.example `code`\nnew line"}
+    r = review.Review(security_fix=True, confidence=0.9, findings=[hostile], served_by={"claude-opus-5-5"}, input_tokens=10, output_tokens=1)
+    text = pr.markdown([pr.Outcome(change("pkg<script>"), "fix", review=r)], notes=["x@y"])
+    assert text.startswith(pr.MARKER)
+    body = text.replace("[quietfix](https://github.com/sathew1337/quietfix)", "")
+    assert "<img" not in body and "<script>" not in body
+    assert "](" not in body and "https://" not in body and "http://" not in body
+    assert "@everyone" not in body and "@y" not in body and "www." not in body
+    assert "1 update in this pull request looks like a security fix" in text
+    assert "XSS \\| " in text
+
+
+def test_markdown_when_nothing_found():
+    r = review.Review(security_fix=False, confidence=0.9, notes=[verdict(False)], served_by={"claude-opus-5-5"})
+    text = pr.markdown([pr.Outcome(change(), "clean", review=r), pr.Outcome(change("big"), "skipped", "diff too large (9 characters)")], [])
+    assert "no security fixes found" in text and "not reviewed: diff too large" in text
+    assert "1 of 2 changed packages reviewed" in text
+
+
+def test_pr_command_dry_run(tmp_path, monkeypatch, capsys):
+    fake_releases(monkeypatch, {"index.js": "a\n"}, {"index.js": "b\n"})
+    report = tmp_path / "report.md"
+    code = cli.main(["pr", "--repo", make_repo(tmp_path), "--base", "HEAD~1", "--dry-run", "--json", "--markdown", str(report)])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["changed_packages"] == 3 and out["reviewed"] == 0 and out["security_fixes"] == 0
+    assert "quietfix dry run" in report.read_text()
+
+
+def test_pr_command_without_dependency_changes(tmp_path, capsys):
+    repo = make_repo(tmp_path)
+    assert cli.main(["pr", "--repo", repo, "--base", "HEAD", "--head", "HEAD"]) == 0
+    assert "No dependency version changes" in capsys.readouterr().out
